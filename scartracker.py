@@ -473,6 +473,55 @@ def ensure_log_config():
     return True
 
 
+def ensure_client_config(folder):
+    """Remove Hearthstone's 10 MB log cap (it stops logging mid-game otherwise).
+    Returns "ok" (already set), "added", "denied" (needs admin) or "skip"."""
+    if not folder or not os.path.isdir(folder):
+        return "skip"
+    path = os.path.join(folder, "client.config")
+    text = ""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return "denied"
+    if re.search(r"FileSizeLimit\.Int\s*=\s*-1", text):
+        return "ok"
+    lines = [ln for ln in text.splitlines() if not ln.strip().startswith("FileSizeLimit")]
+    stripped = [ln.strip() for ln in lines]
+    if "[Log]" in stripped:
+        lines.insert(stripped.index("[Log]") + 1, "FileSizeLimit.Int=-1")
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += ["[Log]", "FileSizeLimit.Int=-1"]
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        return "denied"
+    return "added"
+
+
+def fix_config_as_admin(folder):
+    """Re-launch ourselves with admin rights just to write client.config."""
+    import sys
+    try:
+        import ctypes
+    except ImportError:
+        return False
+    if getattr(sys, "frozen", False):
+        exe, params = sys.executable, '--fix-config "%s"' % folder
+    else:
+        exe, params = sys.executable, '"%s" --fix-config "%s"' % (os.path.abspath(__file__), folder)
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
+    except Exception:
+        return False
+    return rc > 32
+
+
 class LogTail:
     def __init__(self):
         self.path = None
@@ -852,6 +901,21 @@ def run_app():
         tk.Button(win, text="Load", command=ok, bg=GOLD, fg=BG, relief="flat",
                   width=12).pack(pady=10)
 
+    def check_log_limit():
+        res = ensure_client_config(st.get("hs_folder"))
+        if res == "added":
+            messagebox.showinfo(APP_NAME, "Turned off Hearthstone's 10 MB log limit, so long games "
+                                "don't get cut off.\n\nRestart Hearthstone once for it to work.")
+        elif res == "denied":
+            if messagebox.askyesno(APP_NAME, "Hearthstone stops writing its game log after 10 MB, which "
+                                   "cuts off long games.\n\nFixing it needs permission to change one "
+                                   "setting in the Hearthstone folder. Windows will ask you.\n\nFix it now?"):
+                if fix_config_as_admin(st.get("hs_folder")):
+                    messagebox.showinfo(APP_NAME, "Done. Restart Hearthstone once for it to work.")
+                else:
+                    messagebox.showwarning(APP_NAME, "Couldn't change it. Right-click ScarTracker and "
+                                           "pick 'Run as administrator' once to fix it.")
+
     def pick_folder():
         f = filedialog.askdirectory(title="Pick your Hearthstone install folder",
                                     initialdir=st.get("hs_folder") or "C:\\")
@@ -859,6 +923,7 @@ def run_app():
             st["hs_folder"] = os.path.normpath(f)
             save_settings(st)
             tail.path = None
+            check_log_limit()
 
     def reset_record():
         if deck["code"] and messagebox.askyesno(APP_NAME, "Reset the win/loss record for this deck?"):
@@ -999,6 +1064,7 @@ def run_app():
         messagebox.showinfo(APP_NAME, "I couldn't find Hearthstone. Click OK, then pick the folder "
                             "Hearthstone is installed in.")
         pick_folder()
+    check_log_limit()
 
     # Catch up on the current log without counting old games again.
     _, old = tail.read(st.get("hs_folder"))
@@ -1011,4 +1077,9 @@ def run_app():
 
 
 if __name__ == "__main__":
-    run_app()
+    import sys
+    if "--fix-config" in sys.argv:
+        i = sys.argv.index("--fix-config")
+        ensure_client_config(sys.argv[i + 1] if i + 1 < len(sys.argv) else find_hs_folder())
+    else:
+        run_app()
