@@ -10,3 +10,6 @@ Features
 - Opponent's played cards
 - Win/loss record per deck
 - Battlegrounds: average place, top-4 %, 1st %, per hero, Solo and Duos separate
+- Duos: games where your teammate left are detected automatically, shown as +/-0 and left out of your stats
+- Rating box after each game (Hearthstone doesn't log rating) to track gains and losses
+- Remove Last button for games you don't want counted

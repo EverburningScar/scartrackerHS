@@ -13,7 +13,10 @@ What it does:
   * Keeps a win/loss record for each deck.
   * Battlegrounds: tracks your placement every game and shows average
     place, top-4 rate and 1st-place rate, overall and per hero
-    (Solo and Duos kept separate).
+    (Solo and Duos kept separate). Duos games where your teammate left
+    show as +/-0 and don't count against your stats. After each game a
+    small box asks for your new rating (Hearthstone doesn't write rating
+    to its logs), and the tracker works out your gains and losses.
 
 It works by reading Hearthstone's own Power.log, the same way
 Hearthstone Deck Tracker does. It never touches the game itself.
@@ -185,7 +188,8 @@ class Game:
         self.players = {}       # player id -> {"eid": entity id, "human": bool}
         self.player_eid = {}    # player entity id -> player id
         self.hero_of = {}       # player id -> hero entity id
-        self.bg_result = None   # (hero card id, placement) when a BG game ends
+        self.bg_result = None   # (hero card id, placement, teammate_left) when a BG game ends
+        self.abandoned = False  # Duos: your teammate left this game
 
     # -- Battlegrounds ------------------------------------------------
     def is_bg(self):
@@ -286,6 +290,9 @@ class Game:
                 self.hero_of[self.player_eid[eid]] = int(value)
             except ValueError:
                 pass
+        elif tag == "PLAYER_ABANDONED_BY_TEAMMATE" and eid in self.player_eid:
+            if value not in ("0", "") and self.player_eid[eid] == self.bg_me():
+                self.abandoned = True
         elif tag == "PLAYER_LEADERBOARD_PLACE":
             try:
                 self._e(eid)["place"] = int(value)
@@ -375,7 +382,7 @@ class Game:
                     if self.is_bg():
                         hero, place = self.bg_hero()
                         if hero and place:
-                            self.bg_result = (hero, place)
+                            self.bg_result = (hero, place, self.abandoned)
                     return "end"
             else:
                 pid = next((k for k, v in self.names.items() if v == ent), None)
@@ -484,7 +491,9 @@ def save_settings(s):
 
 
 def bg_summary(games):
-    """games: list of {"hero", "place"}. Returns overall + per-hero stats."""
+    """games: list of {"hero", "place"}. Returns overall + per-hero stats.
+    Games where your Duos teammate left don't count."""
+    games = [g for g in games if not g.get("left")]
     def stats(gs):
         n = len(gs)
         if not n:
@@ -523,6 +532,7 @@ def run_app():
     st.setdefault("records", {})
     st.setdefault("bg_games", [])
     st.setdefault("bg_mode", "solo")
+    st.setdefault("bg_rating", {})
     if not st.get("hs_folder"):
         st["hs_folder"] = find_hs_folder()
 
@@ -622,13 +632,19 @@ def run_app():
         overall, last10, per_hero = bg_summary(games)
         title.config(text="Battlegrounds - %s" % ("Duos" if mode == "duo" else "Solo"))
 
+        rating = st["bg_rating"].get(mode)
+        today = time.strftime("%Y-%m-%d")
+        net = sum(g.get("delta", 0) or 0 for g in games
+                  if time.strftime("%Y-%m-%d", time.localtime(g.get("t", 0))) == today)
+        rtext = "Rating %s  (%+d today)" % ("{:,}".format(rating), net) if rating else "Rating: not set"
         if game.active and game.is_bg():
             hero, place = game.bg_hero()
-            live = "In game: %s%s" % (hero_name(hero) if hero else "picking hero",
-                                      "  |  Place %d" % place if place else "")
+            live = "In game: %s%s%s" % (hero_name(hero) if hero else "picking hero",
+                                        "  |  Place %d" % place if place else "",
+                                        "  |  Teammate left (±0)" if game.abandoned else "")
         else:
             live = "Waiting for a Battlegrounds game"
-        status.config(text=live)
+        status.config(text="%s\n%s" % (rtext, live))
 
         top_label.config(text="HERO            GAMES  AVG   TOP4   1ST")
         if overall["n"]:
@@ -647,9 +663,19 @@ def run_app():
 
         bottom_label.config(text="RECENT GAMES (newest first)")
         for g in reversed(games[-30:]):
-            when = time.strftime("%m/%d %H:%M", time.localtime(g.get("t", 0)))
-            side_list.insert("end", " #%d  %-17s %s" % (g["place"], hero_name(g["hero"])[:17], when))
-            side_list.itemconfig("end", fg=GOLD if g["place"] == 1 else (FG if g["place"] <= 4 else DIM))
+            when = time.strftime("%m/%d", time.localtime(g.get("t", 0)))
+            if g.get("left"):
+                change = "±0 left"
+            elif g.get("delta") is not None:
+                change = "%+d" % g["delta"]
+            else:
+                change = ""
+            side_list.insert("end", " #%d %-15s %-7s %s" % (g["place"], hero_name(g["hero"])[:15], change, when))
+            if g.get("left"):
+                color = DIM
+            else:
+                color = GOLD if g["place"] == 1 else (FG if g["place"] <= 4 else RED)
+            side_list.itemconfig("end", fg=color)
 
     def refresh():
         main_list.delete(0, "end")
@@ -661,8 +687,12 @@ def run_app():
             refresh_bg()
         else:
             refresh_deck()
-        for b in deck_buttons:
-            b.config(state="normal" if view["tab"] == "deck" else "disabled")
+        if view["tab"] == "bg":
+            act1.config(text="Set Rating", command=lambda: ask_rating(None))
+            act2.config(text="Remove Last", command=remove_last)
+        else:
+            act1.config(text="Load Deck", command=load_deck)
+            act2.config(text="Reset W/L", command=reset_record)
         mode_btn.config(text="Show %s" % ("Solo" if st["bg_mode"] == "duo" else "Duos"),
                         state="normal" if view["tab"] == "bg" else "disabled")
 
@@ -743,12 +773,67 @@ def run_app():
         save_settings(st)
         refresh()
 
-    deck_buttons = []
-    for text, cmd in (("Load Deck", load_deck), ("Reset W/L", reset_record)):
-        b = tk.Button(btns, text=text, command=cmd, bg=PANEL, fg=FG, relief="flat",
-                      activebackground=DIM, disabledforeground=DIM)
-        b.pack(side="left", expand=True, fill="x", padx=2)
-        deck_buttons.append(b)
+    def remove_last():
+        mode = st["bg_mode"]
+        idx = [i for i, g in enumerate(st["bg_games"]) if g.get("mode", "solo") == mode]
+        if not idx:
+            return
+        g = st["bg_games"][idx[-1]]
+        if messagebox.askyesno(APP_NAME, "Remove your last %s game?\n\n#%d  %s" % (
+                "Duos" if mode == "duo" else "Solo", g["place"], hero_name(g["hero"]))):
+            st["bg_games"].pop(idx[-1])
+            if g.get("delta") and st["bg_rating"].get(mode) is not None:
+                st["bg_rating"][mode] -= g["delta"]
+            save_settings(st)
+            refresh()
+
+    def ask_rating(entry):
+        """Pop up a small box for your new rating. entry = the game just played (or None)."""
+        mode = st["bg_mode"] if entry is None else entry["mode"]
+        prev = st["bg_rating"].get(mode)
+        win = tk.Toplevel(root)
+        win.title("Rating")
+        win.configure(bg=BG)
+        win.attributes("-topmost", True)
+        msg = "New %s rating?" % ("Duos" if mode == "duo" else "Solo")
+        if entry is not None:
+            msg = "#%d with %s\n%s" % (entry["place"], hero_name(entry["hero"]), msg)
+        tk.Label(win, text=msg, bg=BG, fg=FG, justify="left").pack(padx=12, pady=(10, 4), anchor="w")
+        box = tk.Entry(win, width=12, bg=PANEL, fg=FG, insertbackground=FG, font=("Segoe UI", 12))
+        box.pack(padx=12)
+        if prev is not None:
+            box.insert(0, str(prev))
+            box.select_range(0, "end")
+        box.focus_force()
+
+        def save(_e=None):
+            txt = box.get().replace(",", "").strip()
+            if not txt.isdigit():
+                win.destroy()
+                return
+            new = int(txt)
+            if entry is not None and prev is not None:
+                entry["delta"] = new - prev
+            if entry is not None:
+                entry["rating"] = new
+            st["bg_rating"][mode] = new
+            save_settings(st)
+            win.destroy()
+            refresh()
+
+        box.bind("<Return>", save)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        row = tk.Frame(win, bg=BG)
+        row.pack(pady=10)
+        tk.Button(row, text="Save", command=save, bg=GOLD, fg=BG, relief="flat", width=8).pack(side="left", padx=4)
+        tk.Button(row, text="Skip", command=win.destroy, bg=PANEL, fg=FG, relief="flat", width=8).pack(side="left", padx=4)
+
+    act1 = tk.Button(btns, text="Load Deck", command=load_deck, bg=PANEL, fg=FG, relief="flat",
+                     activebackground=DIM)
+    act1.pack(side="left", expand=True, fill="x", padx=2)
+    act2 = tk.Button(btns, text="Reset W/L", command=reset_record, bg=PANEL, fg=FG, relief="flat",
+                     activebackground=DIM)
+    act2.pack(side="left", expand=True, fill="x", padx=2)
     mode_btn = tk.Button(btns, text="Show Duos", command=toggle_mode, bg=PANEL, fg=FG, relief="flat",
                          activebackground=DIM, disabledforeground=DIM)
     mode_btn.pack(side="left", expand=True, fill="x", padx=2)
@@ -758,10 +843,16 @@ def run_app():
     def on_game_end():
         if game.is_bg():
             if game.bg_result:
-                hero, place = game.bg_result
-                st["bg_games"].append({"t": int(time.time()), "hero": hero, "place": place,
-                                       "mode": "duo" if game.is_duo() else "solo"})
+                hero, place, left = game.bg_result
+                entry = {"t": int(time.time()), "hero": hero, "place": place,
+                         "mode": "duo" if game.is_duo() else "solo"}
+                if left:
+                    entry["left"] = True
+                    entry["delta"] = 0      # teammate left: no rating gained or lost
+                st["bg_games"].append(entry)
                 save_settings(st)
+                if not left:
+                    root.after(1500, lambda: ask_rating(entry))
         elif game.result and deck["code"]:
             rec = st["records"].setdefault(deck["code"], [0, 0])
             if game.result == "WON":
