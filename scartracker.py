@@ -11,6 +11,8 @@ What it does:
     show your chance to draw them on the next draw.
   * Lists the cards your opponent has played.
   * Keeps a win/loss record for each deck.
+  * BG Builds: average place / top-4 / 1st by main tribe and by minion,
+    from your board at your last fight each game.
   * Battlegrounds: tracks your placement every game and shows average
     place, top-4 rate and 1st-place rate, overall and per hero
     (Solo and Duos kept separate). Duos games where your teammate left
@@ -88,6 +90,18 @@ class CardDB:
     def name(self, card_id):
         c = self.by_id.get(card_id)
         return c.get("name", card_id) if c else (card_id or "Hidden card")
+
+    def normal_id(self, card_id):
+        """Golden Battlegrounds minions count as their normal version."""
+        c = self.by_id.get(card_id)
+        if c and c.get("battlegroundsNormalDbfId") in self.by_dbf:
+            return self.by_dbf[c["battlegroundsNormalDbfId"]]["id"]
+        return card_id
+
+    def tribes(self, card_id):
+        c = self.by_id.get(card_id) or {}
+        races = c.get("races") or ([c["race"]] if c.get("race") else [])
+        return [r for r in races if r not in ("INVALID", "BLANK")]
 
     def cost(self, card_id):
         c = self.by_id.get(card_id)
@@ -190,6 +204,7 @@ class Game:
         self.hero_of = {}       # player id -> hero entity id
         self.bg_result = None   # (hero card id, placement, teammate_left) when a BG game ends
         self.abandoned = False  # Duos: your teammate left this game
+        self.last_board = []    # BG: your minions (card ids, left to right) at the last combat
 
     # -- Battlegrounds ------------------------------------------------
     def is_bg(self):
@@ -202,6 +217,13 @@ class Game:
         """In Battlegrounds the only human player slot is you (Bob has no account)."""
         humans = [pid for pid, p in self.players.items() if p["human"]]
         return humans[0] if len(humans) == 1 else self.me
+
+    def my_board(self):
+        me = self.bg_me()
+        mins = [e for e in self.ent.values()
+                if e.get("type") == "MINION" and e["zone"] == "PLAY" and e["ctrl"] == me and e["card"]]
+        mins.sort(key=lambda e: e.get("pos", 0))
+        return [e["card"] for e in mins]
 
     def bg_hero(self):
         """(hero card id, current placement) for you, or (None, None)."""
@@ -283,6 +305,13 @@ class Game:
         elif tag == "CONTROLLER":
             try:
                 self._e(eid)["ctrl"] = int(value)
+            except ValueError:
+                pass
+        elif tag == "CARDTYPE":
+            self._e(eid)["type"] = value
+        elif tag == "ZONE_POSITION":
+            try:
+                self._e(eid)["pos"] = int(value)
             except ValueError:
                 pass
         elif tag == "HERO_ENTITY" and eid in self.player_eid:
@@ -377,12 +406,17 @@ class Game:
             elif ent.isdigit():
                 self._tag(int(ent), tag, value)
             elif ent == "GameEntity":
+                # BOARD_VISUAL_STATE 2 = combat starting: save the board you're fighting with.
+                if tag == "BOARD_VISUAL_STATE" and value == "2" and self.is_bg():
+                    board = self.my_board()
+                    if board:
+                        self.last_board = board
                 if tag == "STATE" and value == "COMPLETE" and self.active:
                     self.active = False
                     if self.is_bg():
                         hero, place = self.bg_hero()
                         if hero and place:
-                            self.bg_result = (hero, place, self.abandoned)
+                            self.bg_result = (hero, place, self.abandoned, list(self.last_board))
                     return "end"
             else:
                 pid = next((k for k, v in self.names.items() if v == ent), None)
@@ -456,7 +490,9 @@ class LogTail:
         try:
             size = os.path.getsize(path)
             if size < self.pos:
-                self.pos, self.buf, new_file = 0, "", True
+                # Hearthstone trims Power.log at 10 MB mid-game. Keep the game we're
+                # tracking and just start reading the file from the top again.
+                self.pos, self.buf = 0, ""
             if size == self.pos:
                 return new_file, []
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -511,6 +547,34 @@ def bg_summary(games):
     per_hero = sorted(((h, stats(gs)) for h, gs in heroes.items()),
                       key=lambda x: (-x[1]["n"], x[1]["avg"]))
     return stats(games), stats(games[-10:]), per_hero
+
+
+def bg_build_stats(games, db):
+    """Stats by main tribe and by minion, from your board at the last combat."""
+    def stats(places):
+        n = len(places)
+        return {"n": n, "avg": sum(places) / n,
+                "top4": 100.0 * sum(1 for p in places if p <= 4) / n,
+                "first": 100.0 * sum(1 for p in places if p == 1) / n}
+    by_tribe, by_minion = {}, {}
+    for g in games:
+        if g.get("left") or not g.get("board"):
+            continue
+        board = [db.normal_id(c) for c in g["board"]]
+        counts = {}
+        for c in board:
+            for t in db.tribes(c):
+                if t != "ALL":
+                    counts[t] = counts.get(t, 0) + 1
+        main = max(counts, key=counts.get) if counts else None
+        tribe = main.title() if main and counts[main] >= 3 else "Mixed"
+        by_tribe.setdefault(tribe, []).append(g["place"])
+        for c in set(board):
+            by_minion.setdefault(c, []).append(g["place"])
+    order = lambda kv: (-kv[1]["n"], kv[1]["avg"])
+    tribes = sorted(((k, stats(v)) for k, v in by_tribe.items()), key=order)
+    minions = sorted(((k, stats(v)) for k, v in by_minion.items()), key=order)
+    return tribes, minions
 
 
 # ----------------------------------------------------------------------
@@ -677,6 +741,38 @@ def run_app():
                 color = GOLD if g["place"] == 1 else (FG if g["place"] <= 4 else RED)
             side_list.itemconfig("end", fg=color)
 
+    def refresh_builds():
+        mode = st["bg_mode"]
+        games = [g for g in st["bg_games"] if g.get("mode", "solo") == mode]
+        tribes, minions = bg_build_stats(games, db)
+        title.config(text="BG Builds - %s" % ("Duos" if mode == "duo" else "Solo"))
+        status.config(text="From your board at your last fight each game.\n"
+                           "Gets useful after 30-50 games.")
+        top_label.config(text="                GAMES  AVG   TOP4   1ST")
+        if not tribes:
+            main_list.insert("end", " No boards recorded yet.")
+            main_list.insert("end", " Play a Battlegrounds game with")
+            main_list.insert("end", " the tracker open.")
+        else:
+            main_list.insert("end", "BY TRIBE")
+            main_list.itemconfig("end", fg=GOLD)
+            for t, s in tribes:
+                main_list.insert("end", "%-15s %4d  %4.2f %4d%% %4d%%" % (
+                    t[:15], s["n"], s["avg"], round(s["top4"]), round(s["first"])))
+                main_list.itemconfig("end", fg=FG if s["avg"] <= 4.5 else RED)
+            main_list.insert("end", "")
+            main_list.insert("end", "BY MINION")
+            main_list.itemconfig("end", fg=GOLD)
+            for c, s in minions[:60]:
+                main_list.insert("end", "%-15s %4d  %4.2f %4d%% %4d%%" % (
+                    db.name(c)[:15], s["n"], s["avg"], round(s["top4"]), round(s["first"])))
+                main_list.itemconfig("end", fg=FG if s["avg"] <= 4.5 else RED)
+        last = next((g for g in reversed(games) if g.get("board")), None)
+        bottom_label.config(text="LAST BOARD" + (" (#%d, %s)" % (last["place"], hero_name(last["hero"]))
+                                                 if last else ""))
+        for c in (last or {}).get("board", []):
+            side_list.insert("end", " %s" % db.name(c)[:32])
+
     def refresh():
         main_list.delete(0, "end")
         side_list.delete(0, "end")
@@ -685,16 +781,18 @@ def run_app():
             b.config(bg=GOLD if name == view["tab"] else PANEL, fg=BG if name == view["tab"] else FG)
         if view["tab"] == "bg":
             refresh_bg()
+        elif view["tab"] == "builds":
+            refresh_builds()
         else:
             refresh_deck()
-        if view["tab"] == "bg":
+        if view["tab"] in ("bg", "builds"):
             act1.config(text="Set Rating", command=lambda: ask_rating(None))
             act2.config(text="Remove Last", command=remove_last)
         else:
             act1.config(text="Load Deck", command=load_deck)
             act2.config(text="Reset W/L", command=reset_record)
         mode_btn.config(text="Show %s" % ("Solo" if st["bg_mode"] == "duo" else "Duos"),
-                        state="normal" if view["tab"] == "bg" else "disabled")
+                        state="normal" if view["tab"] in ("bg", "builds") else "disabled")
 
     def toggle_key(_evt=None):
         if view["tab"] != "deck":
@@ -719,7 +817,7 @@ def run_app():
         refresh()
 
     tab_buttons = {}
-    for key, text in (("deck", "Deck"), ("bg", "Battlegrounds")):
+    for key, text in (("deck", "Deck"), ("bg", "Battlegrounds"), ("builds", "BG Builds")):
         b = tk.Button(tabs, text=text, command=lambda k=key: set_tab(k), relief="flat",
                       font=("Segoe UI", 9, "bold"))
         b.pack(side="left", expand=True, fill="x", padx=2)
@@ -843,9 +941,9 @@ def run_app():
     def on_game_end():
         if game.is_bg():
             if game.bg_result:
-                hero, place, left = game.bg_result
+                hero, place, left, board = game.bg_result
                 entry = {"t": int(time.time()), "hero": hero, "place": place,
-                         "mode": "duo" if game.is_duo() else "solo"}
+                         "mode": "duo" if game.is_duo() else "solo", "board": board}
                 if left:
                     entry["left"] = True
                     entry["delta"] = 0      # teammate left: no rating gained or lost

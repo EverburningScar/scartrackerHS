@@ -12,4 +12,5 @@ Features
 - Battlegrounds: average place, top-4 %, 1st %, per hero, Solo and Duos separate
 - Duos: games where your teammate left are detected automatically, shown as +/-0 and left out of your stats
 - Rating box after each game (Hearthstone doesn't log rating) to track gains and losses
+- BG Builds tab: average place, top-4 % and 1st % by main tribe and by minion (from your board at your last fight)
 - Remove Last button for games you don't want counted
