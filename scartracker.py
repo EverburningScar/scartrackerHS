@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""
+ScarTracker - a free Hearthstone deck tracker for Windows.
+
+Needs only Python 3 (from python.org). No extra installs.
+
+What it does:
+  * Load your deck by pasting the deck code (Hearthstone: Copy Deck).
+  * Shows the cards still left in your deck during a match.
+  * Double-click a card to mark it as a KEY card (gold star). Key cards
+    show your chance to draw them on the next draw.
+  * Lists the cards your opponent has played.
+  * Keeps a win/loss record for each deck.
+  * Battlegrounds: tracks your placement every game and shows average
+    place, top-4 rate and 1st-place rate, overall and per hero
+    (Solo and Duos kept separate).
+
+It works by reading Hearthstone's own Power.log, the same way
+Hearthstone Deck Tracker does. It never touches the game itself.
+"""
+
+import base64
+import glob
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+
+APP_NAME = "ScarTracker"
+APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+CARDS_PATH = os.path.join(APP_DIR, "cards.json")
+CARDS_URL = "https://api.hearthstonejson.com/v1/latest/enUS/cards.json"
+DEFAULT_HS_FOLDERS = [
+    r"C:\Program Files (x86)\Hearthstone",
+    r"C:\Program Files\Hearthstone",
+    r"D:\Hearthstone",
+    r"D:\Program Files (x86)\Hearthstone",
+]
+LOG_CONFIG_BLOCK = (
+    "\n[Power]\nLogLevel=1\nFilePrinting=true\nConsolePrinting=false\n"
+    "ScreenPrinting=false\nVerbose=true\n"
+)
+
+
+# ----------------------------------------------------------------------
+# Card database (card names and mana costs from HearthstoneJSON)
+# ----------------------------------------------------------------------
+class CardDB:
+    def __init__(self):
+        self.by_dbf = {}
+        self.by_id = {}
+        self.ready = False
+        self.error = ""
+
+    def load(self):
+        os.makedirs(APP_DIR, exist_ok=True)
+        stale = (not os.path.exists(CARDS_PATH)
+                 or time.time() - os.path.getmtime(CARDS_PATH) > 3 * 24 * 3600)
+        if stale:
+            try:
+                req = urllib.request.Request(CARDS_URL, headers={"User-Agent": APP_NAME})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    data = r.read()
+                with open(CARDS_PATH, "wb") as f:
+                    f.write(data)
+            except Exception as e:  # keep the old copy if the download fails
+                self.error = "Could not download card list: %s" % e
+        try:
+            with open(CARDS_PATH, "r", encoding="utf-8") as f:
+                cards = json.load(f)
+        except Exception as e:
+            self.error = "No card list yet (needs internet once): %s" % e
+            return
+        for c in cards:
+            if "dbfId" in c:
+                self.by_dbf[c["dbfId"]] = c
+            if "id" in c:
+                self.by_id[c["id"]] = c
+        self.ready = True
+        self.error = ""
+
+    def name(self, card_id):
+        c = self.by_id.get(card_id)
+        return c.get("name", card_id) if c else (card_id or "Hidden card")
+
+    def cost(self, card_id):
+        c = self.by_id.get(card_id)
+        return c.get("cost", 0) if c else 0
+
+
+# ----------------------------------------------------------------------
+# Deck codes
+# ----------------------------------------------------------------------
+def _varint(data, i):
+    result = shift = 0
+    while True:
+        b = data[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, i
+        shift += 7
+
+
+def decode_deck(text):
+    """Accepts a bare deck code or the full text from Hearthstone's Copy Deck.
+    Returns (deck_name, code, {dbfId: count})."""
+    name, code = "", ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("###"):
+            name = line.lstrip("#").strip()
+        elif line and not line.startswith("#") and not code:
+            code = line
+    if not code:
+        raise ValueError("No deck code found")
+    data = base64.b64decode(code + "=" * (-len(code) % 4))
+    if not data or data[0] != 0:
+        raise ValueError("That doesn't look like a Hearthstone deck code")
+    i = 1
+    _, i = _varint(data, i)          # version
+    _, i = _varint(data, i)          # format
+    n, i = _varint(data, i)          # heroes
+    for _ in range(n):
+        _, i = _varint(data, i)
+    cards = {}
+    for copies in (1, 2):
+        n, i = _varint(data, i)
+        for _ in range(n):
+            dbf, i = _varint(data, i)
+            cards[dbf] = copies
+    if i < len(data):
+        n, i = _varint(data, i)
+        for _ in range(n):
+            dbf, i = _varint(data, i)
+            cnt, i = _varint(data, i)
+            cards[dbf] = cnt
+    # Anything after this (sideboards) is ignored.
+    return name, code, cards
+
+
+# ----------------------------------------------------------------------
+# Power.log parser
+# ----------------------------------------------------------------------
+P_POWER = "GameState.DebugPrintPower() - "
+P_GAME = "GameState.DebugPrintGame() - "
+RE_FULL = re.compile(r"FULL_ENTITY - (?:Creating ID=(\d+)|Updating (\[.*\])) CardID=(\S*)")
+RE_SHOW = re.compile(r"SHOW_ENTITY - Updating Entity=(.+) CardID=(\S+)")
+RE_HIDE = re.compile(r"HIDE_ENTITY - Entity=(.+?) tag=(\w+) value=(\S+)")
+RE_TAGCH = re.compile(r"TAG_CHANGE Entity=(.+?) tag=(\w+) value=(\S+)")
+RE_TAG = re.compile(r"^tag=(\w+) value=(\S+)")
+RE_ID = re.compile(r"\bid=(\d+)")
+RE_PLAYER = re.compile(r"\bplayer=(\d+)")
+RE_CARDID = re.compile(r"\bcardId=([^\s\]]+)")
+RE_ZONE = re.compile(r"\bzone=(\w+)")
+RE_NAME = re.compile(r"PlayerID=(\d+), PlayerName=(.+)$")
+RE_GTYPE = re.compile(r"GameType=(\w+)")
+RE_PLAYERLINE = re.compile(r"^Player EntityID=(\d+) PlayerID=(\d+) GameAccountId=\[hi=(\d+) lo=(\d+)\]")
+RE_SKIN = re.compile(r"_SKIN_.*$")
+
+
+def base_hero(card_id):
+    """Battlegrounds hero skins share stats with the base hero."""
+    return RE_SKIN.sub("", card_id or "")
+
+
+class Game:
+    def __init__(self):
+        self.reset()
+        self.active = False
+
+    def reset(self):
+        self.ent = {}
+        self.me = None
+        self.drawn = {}         # card id -> copies that left my deck
+        self.opp_played = []    # card ids, oldest first
+        self.names = {}         # player id -> battletag
+        self.result = None      # "WON" / "LOST" / "TIED"
+        self.cur = None
+        self.active = True
+        self.game_type = ""     # e.g. GT_RANKED, GT_BATTLEGROUNDS, GT_BATTLEGROUNDS_DUO
+        self.players = {}       # player id -> {"eid": entity id, "human": bool}
+        self.player_eid = {}    # player entity id -> player id
+        self.hero_of = {}       # player id -> hero entity id
+        self.bg_result = None   # (hero card id, placement) when a BG game ends
+
+    # -- Battlegrounds ------------------------------------------------
+    def is_bg(self):
+        return self.game_type.startswith("GT_BATTLEGROUNDS")
+
+    def is_duo(self):
+        return "DUO" in self.game_type
+
+    def bg_me(self):
+        """In Battlegrounds the only human player slot is you (Bob has no account)."""
+        humans = [pid for pid, p in self.players.items() if p["human"]]
+        return humans[0] if len(humans) == 1 else self.me
+
+    def bg_hero(self):
+        """(hero card id, current placement) for you, or (None, None)."""
+        me = self.bg_me()
+        heid = self.hero_of.get(me)
+        if heid is None:
+            return None, None
+        e = self._e(heid)
+        return e["card"] or None, e.get("place")
+
+    # -- helpers ------------------------------------------------------
+    def _e(self, eid):
+        e = self.ent.get(eid)
+        if e is None:
+            e = {"card": "", "zone": None, "ctrl": None, "counted": False, "left": False}
+            self.ent[eid] = e
+        return e
+
+    def _bracket(self, text):
+        """Read id / player / cardId / zone out of an entity description."""
+        m = RE_ID.search(text)
+        if not m:
+            return None
+        eid = int(m.group(1))
+        e = self._e(eid)
+        p = RE_PLAYER.search(text)
+        if p:
+            e["ctrl"] = int(p.group(1))
+        c = RE_CARDID.search(text)
+        if c and not e["card"]:
+            self._set_card(eid, c.group(1))
+        z = RE_ZONE.search(text)
+        if z and e["zone"] is None:
+            e["zone"] = z.group(1)
+        return eid
+
+    def _set_card(self, eid, card):
+        e = self._e(eid)
+        if not card or e["card"] == card:
+            return
+        had = e["card"]
+        e["card"] = card
+        # Card became known after it already left my deck.
+        if not had and e["left"] and not e["counted"] and self.me is not None and e["ctrl"] == self.me:
+            e["counted"] = True
+            self.drawn[card] = self.drawn.get(card, 0) + 1
+
+    def _set_zone(self, eid, new):
+        e = self._e(eid)
+        old = e["zone"]
+        e["zone"] = new
+        if old == new or old is None:
+            return
+        card = e["card"]
+        # My draws are revealed to me; the opponent's are not. The first
+        # revealed DECK -> HAND move tells us which player we are.
+        if self.me is None and old == "DECK" and new == "HAND" and card and e["ctrl"]:
+            self.me = e["ctrl"]
+        if self.me is None or e["ctrl"] is None:
+            return
+        if e["ctrl"] == self.me:
+            if old == "DECK" and new != "DECK":
+                e["left"] = True
+                if card and not e["counted"]:
+                    e["counted"] = True
+                    self.drawn[card] = self.drawn.get(card, 0) + 1
+            elif new == "DECK":
+                e["left"] = False
+                if e["counted"]:
+                    e["counted"] = False
+                    self.drawn[card] = max(0, self.drawn.get(card, 0) - 1)
+        else:
+            if old == "HAND" and new in ("PLAY", "SECRET", "GRAVEYARD"):
+                self.opp_played.append(card)
+
+    def _tag(self, eid, tag, value):
+        if tag == "ZONE":
+            self._set_zone(eid, value)
+        elif tag == "CONTROLLER":
+            try:
+                self._e(eid)["ctrl"] = int(value)
+            except ValueError:
+                pass
+        elif tag == "HERO_ENTITY" and eid in self.player_eid:
+            try:
+                self.hero_of[self.player_eid[eid]] = int(value)
+            except ValueError:
+                pass
+        elif tag == "PLAYER_LEADERBOARD_PLACE":
+            try:
+                self._e(eid)["place"] = int(value)
+            except ValueError:
+                pass
+
+    # -- public -------------------------------------------------------
+    def deck_size(self):
+        if self.me is None:
+            return None
+        return sum(1 for e in self.ent.values() if e["ctrl"] == self.me and e["zone"] == "DECK")
+
+    def feed(self, line):
+        """Feed one log line. Returns 'end' when a game finishes."""
+        i = line.find(P_POWER)
+        if i < 0:
+            j = line.find(P_GAME)
+            if j >= 0:
+                rest = line[j + len(P_GAME):].strip()
+                m = RE_NAME.search(rest)
+                if m:
+                    self.names[int(m.group(1))] = m.group(2).strip()
+                m = RE_GTYPE.search(rest)
+                if m:
+                    self.game_type = m.group(1)
+            return None
+        s = line[i + len(P_POWER):].strip()
+
+        if s == "CREATE_GAME":
+            self.reset()
+            return None
+
+        m = RE_TAG.match(s)
+        if m:
+            if self.cur is not None:
+                self._tag(self.cur, m.group(1), m.group(2))
+            return None
+        self.cur = None
+
+        m = RE_PLAYERLINE.match(s)
+        if m:
+            eid, pid = int(m.group(1)), int(m.group(2))
+            human = not (m.group(3) == "0" and m.group(4) == "0")
+            self.players[pid] = {"eid": eid, "human": human}
+            self.player_eid[eid] = pid
+            self.cur = eid
+            return None
+
+        m = RE_FULL.search(s)
+        if m:
+            if m.group(1):
+                eid = int(m.group(1))
+            else:
+                eid = self._bracket(m.group(2))
+            if eid is not None:
+                self._set_card(eid, m.group(3))
+                self.cur = eid
+            return None
+
+        m = RE_SHOW.search(s)
+        if m:
+            eid = self._bracket(m.group(1))
+            if eid is not None:
+                self._set_card(eid, m.group(2))
+                self.cur = eid
+            return None
+
+        m = RE_HIDE.search(s)
+        if m:
+            eid = self._bracket(m.group(1))
+            if eid is not None:
+                self._tag(eid, m.group(2), m.group(3))
+            return None
+
+        m = RE_TAGCH.search(s)
+        if m:
+            ent, tag, value = m.groups()
+            if ent.startswith("["):
+                eid = self._bracket(ent)
+                if eid is not None:
+                    self._tag(eid, tag, value)
+            elif ent.isdigit():
+                self._tag(int(ent), tag, value)
+            elif ent == "GameEntity":
+                if tag == "STATE" and value == "COMPLETE" and self.active:
+                    self.active = False
+                    if self.is_bg():
+                        hero, place = self.bg_hero()
+                        if hero and place:
+                            self.bg_result = (hero, place)
+                    return "end"
+            else:
+                pid = next((k for k, v in self.names.items() if v == ent), None)
+                if pid is not None and pid in self.players:
+                    self._tag(self.players[pid]["eid"], tag, value)
+                me = self.bg_me() if self.is_bg() else self.me
+                if tag == "PLAYSTATE" and value in ("WON", "LOST", "TIED") \
+                        and self.result is None and pid is not None and me is not None:
+                    if pid == me:
+                        self.result = value
+                    else:
+                        self.result = {"WON": "LOST", "LOST": "WON"}.get(value, value)
+        return None
+
+
+# ----------------------------------------------------------------------
+# Log file finding / tailing
+# ----------------------------------------------------------------------
+def find_hs_folder():
+    for f in DEFAULT_HS_FOLDERS:
+        if os.path.isdir(os.path.join(f, "Logs")) or os.path.exists(os.path.join(f, "Hearthstone.exe")):
+            return f
+    return ""
+
+
+def find_power_log(folder):
+    if not folder:
+        return None
+    logs = os.path.join(folder, "Logs")
+    cands = glob.glob(os.path.join(logs, "Hearthstone_*", "Power.log"))
+    flat = os.path.join(logs, "Power.log")
+    if os.path.exists(flat):
+        cands.append(flat)
+    if not cands:
+        return None
+    return max(cands, key=os.path.getmtime)
+
+
+def ensure_log_config():
+    """Turn on Hearthstone's Power log. Returns True if we had to add it."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Blizzard", "Hearthstone")
+    if not os.environ.get("LOCALAPPDATA"):
+        return False
+    path = os.path.join(base, "log.config")
+    text = ""
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    if "[Power]" in text:
+        return False
+    os.makedirs(base, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(LOG_CONFIG_BLOCK)
+    return True
+
+
+class LogTail:
+    def __init__(self):
+        self.path = None
+        self.pos = 0
+        self.buf = ""
+
+    def read(self, folder):
+        """Returns (new_file: bool, lines: list)."""
+        path = find_power_log(folder)
+        if not path:
+            return False, []
+        new_file = False
+        if path != self.path:
+            self.path, self.pos, self.buf, new_file = path, 0, "", True
+        try:
+            size = os.path.getsize(path)
+            if size < self.pos:
+                self.pos, self.buf, new_file = 0, "", True
+            if size == self.pos:
+                return new_file, []
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self.pos)
+                data = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return new_file, []
+        data = self.buf + data
+        lines = data.split("\n")
+        self.buf = lines.pop()
+        return new_file, lines
+
+
+# ----------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(s):
+    os.makedirs(APP_DIR, exist_ok=True)
+    tmp = SETTINGS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, indent=2)
+    os.replace(tmp, SETTINGS_PATH)
+
+
+def bg_summary(games):
+    """games: list of {"hero", "place"}. Returns overall + per-hero stats."""
+    def stats(gs):
+        n = len(gs)
+        if not n:
+            return {"n": 0, "avg": 0.0, "top4": 0.0, "first": 0.0}
+        places = [g["place"] for g in gs]
+        return {
+            "n": n,
+            "avg": sum(places) / n,
+            "top4": 100.0 * sum(1 for p in places if p <= 4) / n,
+            "first": 100.0 * sum(1 for p in places if p == 1) / n,
+        }
+    heroes = {}
+    for g in games:
+        heroes.setdefault(base_hero(g["hero"]), []).append(g)
+    per_hero = sorted(((h, stats(gs)) for h, gs in heroes.items()),
+                      key=lambda x: (-x[1]["n"], x[1]["avg"]))
+    return stats(games), stats(games[-10:]), per_hero
+
+
+# ----------------------------------------------------------------------
+# Window
+# ----------------------------------------------------------------------
+BG, FG, DIM, GOLD, RED, PANEL = "#16131a", "#e8e2d8", "#5d5866", "#f2b84b", "#c94a4a", "#221d28"
+
+
+def run_app():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    db = CardDB()
+    game = Game()
+    game.active = False
+    tail = LogTail()
+    st = load_settings()
+    st.setdefault("key_cards", [])
+    st.setdefault("records", {})
+    st.setdefault("bg_games", [])
+    st.setdefault("bg_mode", "solo")
+    if not st.get("hs_folder"):
+        st["hs_folder"] = find_hs_folder()
+
+    deck = {"name": st.get("deck_name", ""), "code": st.get("deck_code", ""), "cards": {}}
+    if deck["code"]:
+        try:
+            _, _, deck["cards"] = decode_deck(deck["code"])
+        except Exception:
+            deck["code"] = ""
+
+    view = {"tab": st.get("tab", "deck")}
+
+    root = tk.Tk()
+    root.title(APP_NAME)
+    root.configure(bg=BG)
+    root.geometry("320x740+20+80")
+    root.attributes("-topmost", True)
+    try:
+        root.attributes("-alpha", 0.94)
+    except tk.TclError:
+        pass
+
+    font = ("Consolas", 10)
+    tabs = tk.Frame(root, bg=BG)
+    tabs.pack(fill="x", padx=6, pady=(6, 0))
+    title = tk.Label(root, text=APP_NAME, bg=BG, fg=GOLD, font=("Segoe UI", 12, "bold"))
+    title.pack(fill="x", pady=(4, 0))
+    status = tk.Label(root, text="", bg=BG, fg=FG, font=("Segoe UI", 9), wraplength=300)
+    status.pack(fill="x")
+
+    btns = tk.Frame(root, bg=BG)
+    btns.pack(fill="x", padx=6, pady=4)
+
+    top_label = tk.Label(root, text="", bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w")
+    top_label.pack(fill="x", padx=6)
+    main_list = tk.Listbox(root, bg=PANEL, fg=FG, font=font, borderwidth=0, highlightthickness=0,
+                           selectbackground=PANEL, selectforeground=FG, activestyle="none", height=22)
+    main_list.pack(fill="both", expand=True, padx=6)
+
+    bottom_label = tk.Label(root, text="", bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w")
+    bottom_label.pack(fill="x", padx=6, pady=(6, 0))
+    side_list = tk.Listbox(root, bg=PANEL, fg=FG, font=font, borderwidth=0, highlightthickness=0,
+                           selectbackground=PANEL, activestyle="none", height=9)
+    side_list.pack(fill="x", padx=6, pady=(0, 6))
+
+    row_ids = []
+
+    def record_text():
+        w, l = st["records"].get(deck["code"], [0, 0]) if deck["code"] else (0, 0)
+        return "Record %d-%d" % (w, l)
+
+    def hero_name(cid):
+        return db.name(base_hero(cid)) if cid else "?"
+
+    # ---------------- deck tab ----------------
+    def refresh_deck():
+        top_label.config(text="YOUR DECK   (double-click = key card \u2605)")
+        bottom_label.config(text="OPPONENT PLAYED (newest first)")
+        size = game.deck_size() if (game.active or game.me) and not game.is_bg() else None
+        if not db.ready:
+            status.config(text=db.error or "Loading card list...")
+        elif not deck["cards"]:
+            status.config(text="Click Load Deck and paste your deck code")
+        else:
+            state = "In game" if game.active and not game.is_bg() else "Waiting for a game"
+            left = "  |  In deck: %d" % size if size is not None else ""
+            status.config(text="%s%s  |  %s" % (state, left, record_text()))
+        title.config(text=deck["name"] or APP_NAME)
+
+        rows = []
+        for dbf, total in deck["cards"].items():
+            c = db.by_dbf.get(dbf)
+            cid = c["id"] if c else str(dbf)
+            name = c.get("name", cid) if c else "Card %d" % dbf
+            cost = c.get("cost", 0) if c else 0
+            rem = max(0, total - game.drawn.get(cid, 0))
+            rows.append((cost, name, cid, rem, total))
+        rows.sort()
+        for cost, name, cid, rem, total in rows:
+            key = cid in st["key_cards"]
+            star = "\u2605" if key else " "
+            pct = ""
+            if key and rem and size:
+                pct = "%3d%%" % round(100.0 * rem / size)
+            main_list.insert("end", "%s%2d %-18s %d/%d %s" % (star, cost, name[:18], rem, total, pct))
+            row_ids.append(cid)
+            main_list.itemconfig("end", fg=DIM if rem == 0 else (GOLD if key else FG))
+
+        for cid in reversed(game.opp_played[-40:]):
+            nm = db.name(cid) if cid else "Secret / hidden"
+            side_list.insert("end", " %2s %s" % (db.cost(cid) if cid else "?", nm[:28]))
+
+    # ---------------- battlegrounds tab ----------------
+    def refresh_bg():
+        mode = st["bg_mode"]
+        games = [g for g in st["bg_games"] if g.get("mode", "solo") == mode]
+        overall, last10, per_hero = bg_summary(games)
+        title.config(text="Battlegrounds - %s" % ("Duos" if mode == "duo" else "Solo"))
+
+        if game.active and game.is_bg():
+            hero, place = game.bg_hero()
+            live = "In game: %s%s" % (hero_name(hero) if hero else "picking hero",
+                                      "  |  Place %d" % place if place else "")
+        else:
+            live = "Waiting for a Battlegrounds game"
+        status.config(text=live)
+
+        top_label.config(text="HERO            GAMES  AVG   TOP4   1ST")
+        if overall["n"]:
+            for label, s in (("ALL GAMES", overall), ("LAST 10", last10)):
+                main_list.insert("end", "%-15s %4d  %4.2f %4d%% %4d%%" % (
+                    label, s["n"], s["avg"], round(s["top4"]), round(s["first"])))
+                main_list.itemconfig("end", fg=GOLD)
+            main_list.insert("end", "")
+        else:
+            main_list.insert("end", " No %s games tracked yet." % ("Duos" if mode == "duo" else "Solo"))
+            main_list.insert("end", " Play one with the tracker open.")
+        for h, s in per_hero:
+            main_list.insert("end", "%-15s %4d  %4.2f %4d%% %4d%%" % (
+                hero_name(h)[:15], s["n"], s["avg"], round(s["top4"]), round(s["first"])))
+            main_list.itemconfig("end", fg=FG if s["avg"] <= 4.5 else RED)
+
+        bottom_label.config(text="RECENT GAMES (newest first)")
+        for g in reversed(games[-30:]):
+            when = time.strftime("%m/%d %H:%M", time.localtime(g.get("t", 0)))
+            side_list.insert("end", " #%d  %-17s %s" % (g["place"], hero_name(g["hero"])[:17], when))
+            side_list.itemconfig("end", fg=GOLD if g["place"] == 1 else (FG if g["place"] <= 4 else DIM))
+
+    def refresh():
+        main_list.delete(0, "end")
+        side_list.delete(0, "end")
+        row_ids.clear()
+        for name, b in tab_buttons.items():
+            b.config(bg=GOLD if name == view["tab"] else PANEL, fg=BG if name == view["tab"] else FG)
+        if view["tab"] == "bg":
+            refresh_bg()
+        else:
+            refresh_deck()
+        for b in deck_buttons:
+            b.config(state="normal" if view["tab"] == "deck" else "disabled")
+        mode_btn.config(text="Show %s" % ("Solo" if st["bg_mode"] == "duo" else "Duos"),
+                        state="normal" if view["tab"] == "bg" else "disabled")
+
+    def toggle_key(_evt=None):
+        if view["tab"] != "deck":
+            return
+        sel = main_list.curselection()
+        if not sel or sel[0] >= len(row_ids):
+            return
+        cid = row_ids[sel[0]]
+        if cid in st["key_cards"]:
+            st["key_cards"].remove(cid)
+        else:
+            st["key_cards"].append(cid)
+        save_settings(st)
+        refresh()
+
+    main_list.bind("<Double-Button-1>", toggle_key)
+
+    def set_tab(t):
+        view["tab"] = t
+        st["tab"] = t
+        save_settings(st)
+        refresh()
+
+    tab_buttons = {}
+    for key, text in (("deck", "Deck"), ("bg", "Battlegrounds")):
+        b = tk.Button(tabs, text=text, command=lambda k=key: set_tab(k), relief="flat",
+                      font=("Segoe UI", 9, "bold"))
+        b.pack(side="left", expand=True, fill="x", padx=2)
+        tab_buttons[key] = b
+
+    def load_deck():
+        win = tk.Toplevel(root)
+        win.title("Load deck")
+        win.configure(bg=BG)
+        win.attributes("-topmost", True)
+        tk.Label(win, text="In Hearthstone: open your deck > Copy Deck.\nPaste it here:",
+                 bg=BG, fg=FG, justify="left").pack(padx=10, pady=(10, 4), anchor="w")
+        box = tk.Text(win, width=46, height=10, bg=PANEL, fg=FG, insertbackground=FG)
+        box.pack(padx=10)
+        try:
+            box.insert("1.0", root.clipboard_get())
+        except tk.TclError:
+            pass
+
+        def ok():
+            try:
+                name, code, cards = decode_deck(box.get("1.0", "end"))
+            except Exception as e:
+                messagebox.showerror(APP_NAME, "Couldn't read that deck code.\n\n%s" % e, parent=win)
+                return
+            deck.update(name=name, code=code, cards=cards)
+            st["deck_name"], st["deck_code"] = name, code
+            save_settings(st)
+            win.destroy()
+            refresh()
+
+        tk.Button(win, text="Load", command=ok, bg=GOLD, fg=BG, relief="flat",
+                  width=12).pack(pady=10)
+
+    def pick_folder():
+        f = filedialog.askdirectory(title="Pick your Hearthstone install folder",
+                                    initialdir=st.get("hs_folder") or "C:\\")
+        if f:
+            st["hs_folder"] = os.path.normpath(f)
+            save_settings(st)
+            tail.path = None
+
+    def reset_record():
+        if deck["code"] and messagebox.askyesno(APP_NAME, "Reset the win/loss record for this deck?"):
+            st["records"][deck["code"]] = [0, 0]
+            save_settings(st)
+            refresh()
+
+    def toggle_mode():
+        st["bg_mode"] = "duo" if st["bg_mode"] == "solo" else "solo"
+        save_settings(st)
+        refresh()
+
+    deck_buttons = []
+    for text, cmd in (("Load Deck", load_deck), ("Reset W/L", reset_record)):
+        b = tk.Button(btns, text=text, command=cmd, bg=PANEL, fg=FG, relief="flat",
+                      activebackground=DIM, disabledforeground=DIM)
+        b.pack(side="left", expand=True, fill="x", padx=2)
+        deck_buttons.append(b)
+    mode_btn = tk.Button(btns, text="Show Duos", command=toggle_mode, bg=PANEL, fg=FG, relief="flat",
+                         activebackground=DIM, disabledforeground=DIM)
+    mode_btn.pack(side="left", expand=True, fill="x", padx=2)
+    tk.Button(btns, text="HS Folder", command=pick_folder, bg=PANEL, fg=FG, relief="flat",
+              activebackground=DIM).pack(side="left", expand=True, fill="x", padx=2)
+
+    def on_game_end():
+        if game.is_bg():
+            if game.bg_result:
+                hero, place = game.bg_result
+                st["bg_games"].append({"t": int(time.time()), "hero": hero, "place": place,
+                                       "mode": "duo" if game.is_duo() else "solo"})
+                save_settings(st)
+        elif game.result and deck["code"]:
+            rec = st["records"].setdefault(deck["code"], [0, 0])
+            if game.result == "WON":
+                rec[0] += 1
+            elif game.result == "LOST":
+                rec[1] += 1
+            save_settings(st)
+
+    last_kind = {"bg": None}
+
+    def poll():
+        try:
+            new_file, lines = tail.read(st.get("hs_folder"))
+            if new_file:
+                game.reset()
+                game.active = False
+            changed = new_file
+            for ln in lines:
+                if game.feed(ln) == "end":
+                    on_game_end()
+                changed = True
+            # Jump to the right tab when a game starts.
+            if game.active and game.game_type and last_kind["bg"] != game.is_bg():
+                last_kind["bg"] = game.is_bg()
+                view["tab"] = "bg" if game.is_bg() else "deck"
+                if game.is_bg():
+                    st["bg_mode"] = "duo" if game.is_duo() else "solo"
+                changed = True
+            if not game.active:
+                last_kind["bg"] = None
+            if changed:
+                refresh()
+        finally:
+            root.after(500, poll)
+
+    def load_db():
+        db.load()
+        root.after(0, refresh)
+
+    threading.Thread(target=load_db, daemon=True).start()
+
+    if ensure_log_config():
+        messagebox.showinfo(APP_NAME, "Game logging is now turned on.\n\n"
+                            "If Hearthstone is open, restart it once so the tracker can see your games.")
+    if not st.get("hs_folder"):
+        messagebox.showinfo(APP_NAME, "I couldn't find Hearthstone. Click OK, then pick the folder "
+                            "Hearthstone is installed in.")
+        pick_folder()
+
+    # Catch up on the current log without counting old games again.
+    _, old = tail.read(st.get("hs_folder"))
+    for ln in old:
+        game.feed(ln)
+
+    refresh()
+    root.after(500, poll)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    run_app()
